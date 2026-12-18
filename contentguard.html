@@ -1,0 +1,26 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>一段文本，三次命中：AC 自动机如何保留重叠词 · 杨友勇</title><link rel="stylesheet" href="style.css"><header><a href="./"><b>杨友勇</b>　/　后端开发笔记</a><a href="https://github.com/yyy369666">GitHub ↗</a></header><main><small>01　/　CONTENTGUARD　·　C++17</small><h1>一段文本，三次命中：AC 自动机如何保留重叠词</h1>
+<p>给审核服务发一条“🌸高额返利返利”。词表里有“高额返利”和“返利”。只要判断是否需要复审，第一次命中就能返回。但要让审核员看到触发原因，就得交代每个词在原文中的位置。这里有两种容易漏掉的结果：长词里的短词，以及紧接着出现的第二个短词。</p>
+<h2>先约定位置的单位</h2><p>ContentGuard 扫描 UTF-8 编码的 std::string。下面用从零开始的左闭右开区间表示字节位置，接口实际返回起点和规则文本。</p>
+<table><tr><th>词</th><th>区间</th><th>原因</th></tr><tr><td>高额返利</td><td>[4, 16)</td><td>花朵占 4 字节</td></tr><tr><td>返利</td><td>[10, 16)</td><td>与长词共享终点</td></tr><tr><td>返利</td><td>[16, 22)</td><td>下一次独立命中</td></tr></table>
+<p>如果把 4 直接交给 Java 的 substring，起点就错了。花朵在 Java 字符串中占两个 UTF-16 代码单元，“高”的索引是 2。跨语言接口应把偏移单位写进字段名。若后续引入文本归一化，还要保留归一化结果到原文的位置映射。</p>
+<h2>短词是怎样被找回来的</h2>
+<p>Trie 树存储规则的公共前缀。读到“高额返利”末尾时，当前节点直接对应长词。它的失败指针指向同样能作为词表前缀的最长真后缀，在这里就是“返利”。如果只在下一次失配时才看失败指针，当前结束的短词就漏了。</p>
+<p>构建时按广度优先顺序处理节点。子节点 k 的失败目标 f 更浅，已经包含它自己继承来的输出。把 f 的输出追加到 k，就能在扫描时一次性拿到所有以当前位置结束的词。</p>
+<pre>int f = advance(nodes[n].fail, c);
+nodes[k].fail = f;
+auto&amp; dst = nodes[k].output;
+dst.insert(dst.end(), nodes[f].output.begin(),
+           nodes[f].output.end());</pre>
+<p>扫描到第 i 个字节后，长度为 L 的词从 i + 1 − L 开始。匹配后保留当前状态，下一字节沿转移边或失败指针继续走。对词表 a、aa 和输入 aaa，这样才能输出 3 次 a 和 2 次 aa。</p>
+<aside>这份实现用空间换取输出速度。若规则是 a、aa、aaa 一直到长度 m，继承的输出表会累计约 m(m+1)/2 个编号。词表很大时，可以改为沿输出链接访问终止节点，比较建表内存和扫描耗时。</aside>
+<h2>先核对结果，再比较速度</h2>
+<p><a href="https://github.com/yyy369666/ContentGuard/blob/b33075a/checks.cpp">差分测试</a>固定随机种子 42，生成 1,000 组短串，每组再拼上“福利福利”。逐词查找从上次起点加一继续，允许重叠。测试逐个核对规则编号与位置，最后核对总数。只比较总数会放过“漏一个、多报一个”的错误。</p>
+<p><a href="https://github.com/yyy369666/ContentGuard/blob/b33075a/bench.cpp">性能实验</a>使用另一批数据。500 个共享 tag 前缀的词，2,000 篇各 512 字节的合成文本，其中一半插入一个词。Windows、MinGW g++ 16.2、-O2，连续运行五轮，两种方法每轮均命中 1,000 次。</p>
+<table><tr><th>阶段</th><th>最小值 / ms</th><th>中位数 / ms</th><th>最大值 / ms</th></tr><tr><td>构建</td><td>0.1243</td><td>0.1271</td><td>0.1316</td></tr><tr><td>逐词 find</td><td>105.939</td><td>122.935</td><td>131.818</td></tr><tr><td>AC 扫描</td><td>3.6813</td><td>3.7914</td><td>4.3532</td></tr></table>
+<p>两组中位数相除约为 32.4。这是固定数据上的批量内存匹配比值。逐词方案要发起一百万组“文本与词”的查找，自动机复用建好的状态图。哈希转移在平均常数时间下，扫描的摊还成本随输入字节数和输出数增长。短词极多时，仅返回所有命中就可能很贵。</p>
+<p>两个实现的工作量也有差别：find 只计数，自动机还创建了命中数组。计时没有覆盖 HTTP、数据库和排队，不能拿这个比值推算接口吞吐量。下一轮可以固定总字节数，将词表缩到 5 条，交替运行两种算法，并分别测只判定和返回全部位置两种需求。</p>
+<h2>在仓库根目录复现</h2><pre>g++ -O2 -std=c++17 checks.cpp -o checks
+./checks
+g++ -O2 -std=c++17 bench.cpp -o bench
+./bench</pre>
+<p><a href="https://github.com/yyy369666/ContentGuard/blob/b33075a/matcher.hpp">匹配器源码</a>　<a href="https://github.com/yyy369666/ContentGuard/actions/runs/50265462802">云端测试记录</a></p><nav><a href="audittest.html">下一篇 · 同一版本能否被处理两次？ →</a></nav></main><footer><a href="./">返回文章目录</a><span>杨友勇 · 项目开发与文章撰写使用了 AI 辅助</span></footer></html>

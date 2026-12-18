@@ -1,0 +1,28 @@
+<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>16 个请求，只有一次写入：如何验证并发审核 · 杨友勇</title><link rel="stylesheet" href="style.css"><header><a href="./"><b>杨友勇</b>　/　后端开发笔记</a><a href="https://github.com/yyy369666">GitHub ↗</a></header><main><small>02　/　AUDITTEST　·　JAVA 17</small><h1>16 个请求，只有一次写入：如何验证并发审核</h1>
+<p>两名审核员打开同一条笔记。甲点通过，乙点驳回。如果两边都收到成功，后来提交的决定可能悄悄覆盖前一次决定。怎样从 HTTP 接口外部证明这个问题在一次测试中没有发生？</p>
+<h2>把“只有一次”写成三个断言</h2>
+<p>先用随机 UUID 隔离测试数据，向版本 0 提交“返利”，创建一条版本 1 的待审记录。16 个客户端任务都使用这个版本，交替选择通过或驳回。任何一个都可以成功，不预设调度顺序。</p>
+<pre>var pool = Executors.newFixedThreadPool(16);
+var gate = new CyclicBarrier(16);
+// 每个任务在发出请求前等待其余任务
+gate.await(10, TimeUnit.SECONDS);
+return request(n+"1/"+action,"review").statusCode();</pre>
+<p>屏障让任务尽量同时起跑，操作系统和连接池仍可能错开实际到达时间。线程数必须容纳所有等待方。若改用 8 个线程等待 16 方到齐，前 8 个会占住线程，剩下的任务只能排队，最终屏障超时。</p>
+<table><tr><th>检查项</th><th>预期</th><th>能发现的错误</th></tr><tr><td>201</td><td>1 次</td><td>无成功或多次成功</td></tr><tr><td>409</td><td>15 次</td><td>把服务错误当作版本冲突</td></tr><tr><td>历史快照</td><td>共 2 条</td><td>返回冲突却仍追加数据</td></tr></table>
+<p>两条快照分别来自创建和成功的审核。当前测试通过统计响应中 revision 字段出现次数校验数量。它仍可能放过“历史条数正确，但最终动作错误”。更严谨的做法是保存获胜任务的动作，解析 JSON，核对版本序列 [1, 2]、第二条动作和最终状态。</p>
+<h2>服务如何决定谁赢</h2>
+<p><a href="https://github.com/yyy369666/ContentGuard/blob/b33075a/main.cpp">History::handle</a> 在进程内持有互斥锁，读取最新快照并比较请求版本。第一个成功的决定追加版本 2，此后携带版本 1 的操作收到 409。SQLite 的联合主键 (id, rev) 也禁止相同版本重复落库。</p>
+<p>全局锁会把不同笔记的读写也串行化。跨进程时它更无法协调不同实例。若迁移到数据库条件更新，可以在同一事务里按笔记 ID、版本与待审状态更新当前行，检查受影响行数，再追加历史。要另行处理数据库忙、事务失败和客户端重试。</p>
+<h2>为什么第一次云端运行只通过了 11 项</h2>
+<p><a href="https://github.com/yyy369666/AuditTest/actions/runs/50265223442">首次日志</a>里，competingReviewers 抛出了 HttpTimeoutException。超时意味着客户端未按期拿到响应，不能把它算作一次 409，也无法仅凭超时判断服务端是否写入。</p>
+<p>一个可检验的假设是，阻塞式 HTTP 服务的空闲长连接占用了处理线程。<a href="https://github.com/yyy369666/ContentGuard/commit/b33075a">修复提交</a>把工作池设为 24 个线程，空闲连接等待设为 1 秒。保留 16 路并发和 5 秒请求时限，<a href="https://github.com/yyy369666/AuditTest/actions/runs/50265463913">下一轮 12 项全部通过</a>。</p>
+<aside>两项配置一起改了。一次通过不能证明是哪项改动起作用。可按默认与 24 线程、默认与 1 秒空闲时间组成四组，分别重复运行，记录超时率、活跃连接数、进入处理函数前的排队时间与锁等待时间。</aside>
+<h2>规则回归也需要检查单条结果</h2>
+<p>同样的思路可以用于版本评估。把“应人工复审”设为正类，24 条合成样本中正负各 12 条。把同一份文本分别发给 /scan/v1 和 /scan/v2，记录响应头 X-State，再与标签比较。</p>
+<table><tr><th>规则</th><th>真阳</th><th>误判</th><th>漏判</th><th>真阴</th><th>精确率 / 召回率</th></tr><tr><td>v1</td><td>7</td><td>5</td><td>5</td><td>7</td><td>58.3% / 58.3%</td></tr><tr><td>v2</td><td>10</td><td>2</td><td>2</td><td>10</td><td>83.3% / 83.3%</td></tr></table>
+<p>v2 判为待审的 12 条里有 10 条确实应复审，精确率为 10/12。应复审的 12 条里找回 10 条，召回率也为 10/12。两项相同是该样本的巧合。</p>
+<p>旧版错 10 条，新版错 4 条。逐条比较才看到，修正了 8 条，又引入 2 条新错。删去“福利”后，“限时福利，速来”漏判；加入“免费领取”后，“学校提供免费领取的教材”被误判。</p>
+<p>目前任一类错误总数上升都会使测试失败。这两条新增错误仍能通过总量检查，所以报告必须保留变化明细。下一步可给关键样本设置单独断言，其余样本继续比较总体指标。合成样本只用于展示回归方法，无法估计真实社区风险。</p>
+<h2>复现实验</h2><p>按 <a href="https://github.com/yyy369666/ContentGuard">ContentGuard 说明</a>编译服务，在第一个终端执行以下第一行。第二个终端进入 AuditTest 根目录，用 JDK 17 和 Bash 执行第二行。对照 build/report.md 检查变化。</p><pre>./build/guard :memory:
+bash run.sh</pre>
+<p><a href="https://github.com/yyy369666/AuditTest/blob/c663dc8/AuditTest.java">测试源码</a>　<a href="https://github.com/yyy369666/AuditTest/blob/c663dc8/example-report.md">样例报告</a>　<a href="contentguard.html">上一篇 · AC 自动机</a></p></main><footer><a href="./">返回文章目录</a><span>杨友勇 · 项目开发与文章撰写使用了 AI 辅助</span></footer></html>
